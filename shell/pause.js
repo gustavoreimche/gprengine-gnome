@@ -12,6 +12,11 @@ const OBJECT_PATH = '/dev/gpr/GprEngine';
 const SETTLE_MS = 500;
 // Fração da área útil que as janelas precisam cobrir para contar como coberto.
 const COVERED_FRACTION = 0.95;
+// Arrastar uma janela gera dezenas de eventos por segundo; a conta é feita
+// uma vez a cada intervalo destes.
+const EVALUATE_MS = 60;
+// Motivos que valem para todos os monitores: com um deles ativo nada aparece.
+const IDLE_REASONS = ['fullscreen', 'covered', 'screen-off', 'battery'];
 
 const UPOWER_STATE_DISCHARGING = 2;
 
@@ -49,10 +54,15 @@ const REAL_WINDOWS = new Set([
 export class PauseController {
     // `connectors` devolve um Map de índice do monitor -> conector ('HDMI-1'),
     // só dos monitores que têm janela do renderer.
-    constructor(settings, isRenderer, connectors) {
+    // `onIdle(bool)` é chamado quando o wallpaper inteiro passa a ficar
+    // escondido (ou deixa de ficar).
+    constructor(settings, isRenderer, connectors, onIdle) {
         this._settings = settings;
         this._isRenderer = isRenderer;
         this._connectors = connectors;
+        this._onIdle = onIdle;
+        this._idle = false;
+        this._queuedId = 0;
         this._sent = new Map();
         this._powerSaving = null;
         this._onBattery = false;
@@ -64,24 +74,26 @@ export class PauseController {
             Gio.BusType.SESSION, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
             () => this._resend(), null);
 
+        const queue = () => this._queueEvaluate();
         global.display.connectObject(
-            'in-fullscreen-changed', () => this._evaluate(),
-            'restacked', () => this._evaluate(),
+            'in-fullscreen-changed', queue,
+            'restacked', queue,
             'window-created', (_d, window) => this._watch(window),
             this);
         global.window_manager.connectObject(
-            'switch-workspace', () => this._evaluate(),
-            'minimize', () => this._evaluate(),
-            'unminimize', () => this._evaluate(),
-            'size-change', () => this._evaluate(),
-            'destroy', () => this._evaluate(),
+            'switch-workspace', queue,
+            'minimize', queue,
+            'unminimize', queue,
+            'size-change', queue,
+            'destroy', queue,
             this);
+        // A visão geral mostra o fundo: retomar sem esperar.
         Main.overview.connectObject(
             'showing', () => this._evaluate(),
-            'hidden', () => this._evaluate(),
+            'hidden', queue,
             this);
         Main.layoutManager.connectObject(
-            'monitors-changed', () => this._evaluate(), this);
+            'monitors-changed', queue, this);
         global.backend.get_monitor_manager().connectObject(
             'power-save-mode-changed', (_mm, mode) => {
                 // O enum não é exposto ao GJS; 0 é "ligada".
@@ -135,16 +147,22 @@ export class PauseController {
     // --- janelas ---
 
     _watch(window) {
-        if (!window || this._watched.has(window) || this._isRenderer(window))
+        // Janela nova do renderer (subiu ou voltou da suspensão): os motivos
+        // por monitor dependem dela.
+        if (this._isRenderer(window)) {
+            this._queueEvaluate();
+            return;
+        }
+        if (!window || this._watched.has(window))
             return;
         this._watched.add(window);
         window.connectObject(
-            'position-changed', () => this._evaluate(),
-            'size-changed', () => this._evaluate(),
+            'position-changed', () => this._queueEvaluate(),
+            'size-changed', () => this._queueEvaluate(),
             'unmanaged', () => {
                 window.disconnectObject(this);
                 this._watched.delete(window);
-                this._evaluate();
+                this._queueEvaluate();
             }, this);
     }
 
@@ -186,6 +204,13 @@ export class PauseController {
     // --- decisão ---
 
     _compute() {
+        // A mesma conta de cobertura serve ao motivo geral e ao do monitor.
+        const coveredCache = new Map();
+        const isCovered = index => {
+            if (!coveredCache.has(index))
+                coveredCache.set(index, this._isCovered(index));
+            return coveredCache.get(index);
+        };
         const monitors = Main.layoutManager.monitors.map((_m, i) => i);
         const overview = Main.overview.visible;
         // Na visão geral o fundo aparece mesmo com janela em tela cheia.
@@ -193,7 +218,7 @@ export class PauseController {
             monitors.every(i => global.display.get_monitor_in_fullscreen(i));
         const covered = !overview && !fullscreen && monitors.length > 0 &&
             this._settings.get_boolean('pause-when-covered') &&
-            monitors.every(i => this._isCovered(i));
+            monitors.every(isCovered);
         const mode = this._settings.get_string('battery-mode');
         // Por monitor: com uma janela maximizada num e a área de trabalho à
         // vista no outro, só o primeiro para de desenhar.
@@ -203,7 +228,7 @@ export class PauseController {
             perMonitor[`fullscreen@${connector}`] = !overview &&
                 global.display.get_monitor_in_fullscreen(index);
             perMonitor[`covered@${connector}`] = !overview && coverPauses &&
-                this._isCovered(index);
+                isCovered(index);
         }
         // Um monitor que saiu não segura mais nenhum motivo.
         for (const reason of this._sent.keys()) {
@@ -222,7 +247,33 @@ export class PauseController {
         };
     }
 
+    _queueEvaluate() {
+        if (this._queuedId)
+            return;
+        this._queuedId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, EVALUATE_MS, () => {
+            this._queuedId = 0;
+            this._evaluate();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _clearQueued() {
+        if (this._queuedId) {
+            GLib.source_remove(this._queuedId);
+            this._queuedId = 0;
+        }
+    }
+
+    _syncIdle() {
+        const idle = IDLE_REASONS.some(reason => this._sent.get(reason));
+        if (idle === this._idle)
+            return;
+        this._idle = idle;
+        this._onIdle?.(idle);
+    }
+
     _evaluate() {
+        this._clearQueued();
         const {reasons, powerSaving} = this._compute();
         this._setPowerSaving(powerSaving);
 
@@ -241,9 +292,11 @@ export class PauseController {
                 const settled = this._compute().reasons;
                 for (const [reason, active] of Object.entries(settled))
                     this._setReason(reason, active);
+                this._syncIdle();
                 return GLib.SOURCE_REMOVE;
             });
         }
+        this._syncIdle();
     }
 
     _clearSettle() {
@@ -297,6 +350,7 @@ export class PauseController {
 
     destroy() {
         this._clearSettle();
+        this._clearQueued();
         this._cancellable?.cancel();
         this._upower?.disconnectObject(this);
         this._upower = null;

@@ -38,6 +38,8 @@ class Package:
     # Preenchido quando o pacote não pode ser aplicado; a galeria mostra.
     error: str = ''
     unsupported: bool = False
+    # Teto de quadros por segundo pedido pelo autor (0: sem teto próprio).
+    fps: int = 0
     extra: dict = field(default_factory=dict)
 
     @property
@@ -53,7 +55,7 @@ class Package:
             'id': self.id, 'name': self.name, 'author': self.author,
             'type': self.type, 'path': self.path, 'thumbnail': self.thumbnail,
             'builtin': self.builtin, 'error': self.error,
-            'unsupported': self.unsupported,
+            'unsupported': self.unsupported, 'fps': self.fps,
         }
 
 
@@ -90,6 +92,9 @@ def load(path, builtin=False):
     pkg.name = str(manifest.get('name') or pkg_id)
     pkg.author = str(manifest.get('author') or '')
     pkg.type = str(manifest.get('type') or '')
+    fps = manifest.get('fps')
+    if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
+        pkg.fps = max(1, min(240, round(fps)))
 
     thumb = manifest.get('thumbnail')
     if isinstance(thumb, str):

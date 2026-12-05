@@ -47,6 +47,7 @@ por-do-sol/
 | `type` | `glsl` (os tipos `web` e `video` estão reservados para o futuro). |
 | `entry` | O arquivo do shader, dentro da pasta. |
 | `thumbnail` | Opcional: uma imagem sua para o cartão. Sem ela, o GprEngine tira uma foto do shader aos 5 segundos. |
+| `fps` | Opcional: teto de quadros por segundo deste wallpaper, abaixo do limite dos Ajustes. Para animações bem lentas, 5 ou 10 bastam. |
 
 Um wallpaper seu com o mesmo `id` de um que veio com o programa toma o lugar
 dele: é o jeito de ajustar um existente sem mexer no original (copie a pasta
@@ -131,6 +132,10 @@ mais de 8 milhões de execuções por quadro.
 - Em Ajustes, a **escala de renderização** e o **limite de quadros** aliviam um
   shader pesado sem mexer no código.
 - O wallpaper pausa sozinho quando está coberto; não precisa tratar isso.
+- O ritmo sai do que o shader usa. Sem `iTime`, `iTimeDelta` nem `iFrame`, mas
+  com `iDate` ou `iWeather` (um relógio sem animação), ele desenha um quadro
+  por segundo, no virar do segundo. Sem nenhum deles, desenha uma vez só. Para
+  uma animação lenta, use `fps` no `manifest.json`.
 
 Os mais de 40 wallpapers em `wallpapers/` do repositório são exemplos para
 ler e copiar.

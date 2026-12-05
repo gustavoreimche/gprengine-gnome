@@ -3,6 +3,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -42,6 +43,14 @@ class LiveLayer extends Clutter.Actor {
             source: backgroundActor,
             coordinate: Clutter.BindCoordinate.SIZE,
         }));
+        // O último quadro, parado, enquanto o renderer está suspenso. Fica
+        // embaixo do clone: quando o renderer volta, o clone aparece por cima.
+        this._frozen = new St.Widget({visible: false});
+        this._frozen.add_constraint(new Clutter.BindConstraint({
+            source: this,
+            coordinate: Clutter.BindCoordinate.SIZE,
+        }));
+        this.add_child(this._frozen);
         this._clone = new WholeClone();
         this._clone.add_constraint(new Clutter.BindConstraint({
             source: this,
@@ -105,14 +114,45 @@ class LiveLayer extends Clutter.Actor {
             return;
         this._clone.source = windowActor;
         this.remove_all_transitions();
-        if (windowActor) {
-            this.ease({
-                opacity: 255,
-                duration: FADE_MS,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            });
-        } else {
-            this.opacity = 0;
+        this._clone.remove_all_transitions();
+        if (!windowActor) {
+            this._clone.opacity = 255;
+            this.opacity = this._frozen.visible ? 255 : 0;
+            return;
+        }
+        // Com o quadro congelado na tela, só o clone aparece aos poucos por
+        // cima dele; sem ele, a camada inteira.
+        const frozen = this._frozen.visible;
+        if (frozen) {
+            this.opacity = 255;
+            this._clone.opacity = 0;
+        }
+        (frozen ? this._clone : this).ease({
+            opacity: 255,
+            duration: FADE_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => {
+                if (this._clone.source === windowActor)
+                    this.setFrozen(null);
+            },
+        });
+    }
+
+    setFrozen(path) {
+        if (!path) {
+            this._frozen.hide();
+            this._frozen.style = null;
+            if (!this._clone.source)
+                this.opacity = 0;
+            return;
+        }
+        const uri = GLib.filename_to_uri(path, null);
+        this._frozen.style =
+            `background-image: url("${uri}"); background-size: cover;`;
+        this._frozen.show();
+        if (!this._clone.source) {
+            this.remove_all_transitions();
+            this.opacity = 255;
         }
     }
 });
@@ -132,6 +172,9 @@ export class WallpaperManager {
         this._settings = settings;
         this._windows = new Map();
         this._layers = new Set();
+        // Monitor (índice) -> PNG do último quadro, enquanto o renderer está
+        // suspenso.
+        this._frozen = new Map();
         this._refuseId = 0;
         this._injections = new InjectionManager();
 
@@ -302,7 +345,26 @@ export class WallpaperManager {
         const layer = new LiveLayer(backgroundActor, this._settings);
         this._layers.add(layer);
         layer.connect('destroy', () => this._layers.delete(layer));
+        const frozen = this._frozen.get(layer.monitorIndex);
+        if (frozen)
+            layer.setFrozen(frozen);
         layer.setSource(this._sourceFor(layer.monitorIndex));
+    }
+
+    // `frozen`: conector -> caminho do PNG, como o Freeze do renderer devolve.
+    setFrozen(frozen) {
+        const monitors = global.backend.get_monitor_manager();
+        this._frozen.clear();
+        for (const [connector, path] of Object.entries(frozen)) {
+            const index = monitors.get_monitor_for_connector(connector);
+            if (index >= 0)
+                this._frozen.set(index, path);
+        }
+        for (const layer of this._layers) {
+            const path = this._frozen.get(layer.monitorIndex);
+            if (path)
+                layer.setFrozen(path);
+        }
     }
 
     _sourceFor(monitorIndex) {
@@ -316,6 +378,12 @@ export class WallpaperManager {
     _syncLayers() {
         for (const layer of this._layers)
             layer.setSource(this._sourceFor(layer.monitorIndex));
+        // O renderer voltou: as camadas que nascerem daqui em diante não
+        // precisam mais do quadro congelado.
+        for (const index of [...this._frozen.keys()]) {
+            if (this._sourceFor(index))
+                this._frozen.delete(index);
+        }
     }
 
     // --- esconder das listas de janelas ---

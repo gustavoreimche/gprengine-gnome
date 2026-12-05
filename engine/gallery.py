@@ -40,6 +40,8 @@ CSS = """
 SCALES = [(50, '50 %'), (75, '75 %'), (100, '100 %')]
 FPS = [(15, '15 FPS'), (20, '20 FPS'), (30, '30 FPS'), (60, '60 FPS')]
 GPUS = [('integrated', 'Integrada'), ('discrete', 'Dedicada (NVIDIA)')]
+SUSPEND = [(0, 'Nunca'), (60, 'Depois de 1 minuto'), (120, 'Depois de 2 minutos'),
+           (300, 'Depois de 5 minutos')]
 BATTERY = [('continue', 'Continuar'), ('limit', 'Limitar a 15 FPS'),
            ('pause', 'Pausar')]
 # Siglas dos estados, para "Araranguá, SC" achar "Santa Catarina".
@@ -608,6 +610,11 @@ class GalleryWindow(Adw.ApplicationWindow):
             'Menos quadros aliviam o sistema inteiro: a tela é refeita a cada '
             'quadro do wallpaper. 15 ou 20 bastam para animações calmas',
             'fps-limit', FPS))
+        performance.add(self._combo(
+            'Liberar a memória quando escondido',
+            'Com o wallpaper escondido (tela cheia, coberto, tela desligada) '
+            'o renderer sai; o último quadro fica no fundo até ele voltar',
+            'suspend-after', SUSPEND))
         self.gpu_row = self._combo(
             'Placa de vídeo',
             'A integrada gasta menos; trocar reinicia o wallpaper', 'gpu',

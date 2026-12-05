@@ -6,8 +6,10 @@ que chama SetPaused por D-Bus.
 
 import json
 import os
-import sys
 import random
+import re
+import signal
+import sys
 import threading
 import time
 
@@ -38,6 +40,7 @@ INTERFACE_XML = f"""
     <method name="Reload"/>
     <method name="List"><arg type="s" name="json" direction="out"/></method>
     <method name="Stats"><arg type="s" name="json" direction="out"/></method>
+    <method name="Freeze"><arg type="s" name="json" direction="out"/></method>
     <property name="Current" type="s" access="read"/>
     <property name="Paused" type="b" access="read"/>
     <signal name="Changed"/>
@@ -57,6 +60,21 @@ WEATHER_EVERY = 15 * 60
 WEATHER_RETRY = 5 * 60
 WEATHER_BLEND = 90.0
 
+CACHE_DIR = os.path.dirname(packages.THUMB_DIR)
+# Resultado da compilação de cada wallpaper, para não recompilar todos a cada
+# vez que o renderer sobe.
+VALIDATION_CACHE = os.path.join(CACHE_DIR, 'validated.json')
+# O quadro de cada monitor gravado por Freeze, que a extensão mostra enquanto
+# o renderer está fora do ar.
+FROZEN_DIR = os.path.join(CACHE_DIR, 'frozen')
+# O relógio da animação, para o renderer seguinte continuar de onde este
+# parou em vez de voltar a zero.
+CLOCK_FILE = os.path.join(CACHE_DIR, 'clock.json')
+
+# Uniforms que mudam a cada quadro e os que só mudam de segundo em segundo.
+ANIMATED_RE = re.compile(r'\b(iTime|iTimeDelta|iFrame)\b')
+CLOCK_RE = re.compile(r'\b(iDate|iWeather)\b')
+
 
 class WallpaperWindow(Gtk.Window):
     def __init__(self, engine, monitor):
@@ -69,8 +87,6 @@ class WallpaperWindow(Gtk.Window):
         self._program_id = None
         self._target = gl.Target()
         self._vao = gl.c_uint(0)
-        self._tick_id = 0
-        self._next_render = None
         self._last_time = 0.0
         self.size = (0, 0)
         self.target_size = (0, 0)
@@ -114,10 +130,9 @@ class WallpaperWindow(Gtk.Window):
             return
         gl.glGenVertexArrays(1, gl.byref(self._vao))
         self.engine.on_window_realized(self)
-        self.set_running(self.engine.runs(self.monitor.get_connector()))
+        self.engine.schedule_frames()
 
     def _on_unrealize(self, area):
-        self.set_running(False)
         area.make_current()
         if area.get_error():
             return
@@ -157,29 +172,13 @@ class WallpaperWindow(Gtk.Window):
         self.area.make_current()
         return self.area.get_error() is None
 
-    # --- relógio de quadros ---
+    # --- quadros ---
 
-    def set_running(self, running):
-        if running and not self._tick_id and self.area.get_realized():
-            self._next_render = None
-            self._tick_id = self.area.add_tick_callback(self._on_tick)
-        elif not running and self._tick_id:
-            self.area.remove_tick_callback(self._tick_id)
-            self._tick_id = 0
-
-    def _on_tick(self, area, clock):
-        now = clock.get_frame_time()
-        interval = 1_000_000 / self.engine.fps
-        # Tolerância de 2 ms: o tick vem no ritmo do monitor, não no nosso.
-        if self._next_render is None or now >= self._next_render - 2000:
-            # Agenda a partir do horário previsto, não do real, para o atraso
-            # de um quadro não se acumular nos seguintes.
-            due = now if self._next_render is None else self._next_render
-            self._next_render = max(due + interval, now)
-            self.frames += 1
-            self.engine.frames += 1
-            area.queue_render()
-        return GLib.SOURCE_CONTINUE
+    def tick(self):
+        """Um quadro novo da animação. Quem chama é o timer do Engine."""
+        self.frames += 1
+        self.engine.frames += 1
+        self.area.queue_render()
 
     # --- desenho ---
 
@@ -248,14 +247,30 @@ class WallpaperWindow(Gtk.Window):
 
     def render_thumbnail(self, program, path):
         """Um quadro parado em THUMB_TIME, gravado como PNG."""
-        width, height = THUMB_SIZE
+        self._save_frame(program, *THUMB_SIZE, path,
+                         (THUMB_TIME, 1 / 30, 150, self.engine.date(),
+                          self.engine.weather()))
+
+    def render_still(self, path):
+        """O quadro que está na tela agora, gravado como PNG, no tamanho em
+        que o shader é desenhado. Falso se ainda não há o que gravar."""
+        width, height = self.target_size
+        if (width <= 0 or height <= 0 or not self._program or
+                not self.make_current()):
+            return False
+        self._save_frame(self._program, width, height, path,
+                         (self.engine.clock(), 0.0, self.frames,
+                          self.engine.date(), self.engine.weather()),
+                         fast=True)
+        return True
+
+    def _save_frame(self, program, width, height, path, args, fast=False):
         target = gl.Target()
         try:
             target.ensure(width, height)
             gl.glViewport(0, 0, width, height)
             gl.glBindVertexArray(self._vao)
-            program.draw(width, height, THUMB_TIME, 1 / 30, 150,
-                         self.engine.date(), self.engine.weather())
+            program.draw(width, height, *args)
             gl.glBindVertexArray(0)
             gl.glUseProgram(0)
             data = gl.read_rgba(width, height)
@@ -269,7 +284,10 @@ class WallpaperWindow(Gtk.Window):
         pixbuf = pixbuf.flip(False)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f'{path}.tmp'
-        pixbuf.savev(tmp, 'png', [], [])
+        # Compressão leve: o quadro congelado é gravado com pressa, na hora de
+        # o renderer sair.
+        keys, values = (['compression'], ['1']) if fast else ([], [])
+        pixbuf.savev(tmp, 'png', keys, values)
         os.replace(tmp, path)
 
 
@@ -305,6 +323,8 @@ class Engine(Gtk.Application):
         self._weather_where = None
         self._weather_busy = False
         self._weather_info = {}
+        self._frame_id = 0
+        self._rates = {}
 
     # --- ciclo de vida ---
 
@@ -320,6 +340,10 @@ class Engine(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
+        self._restore_clock()
+        # SIGTERM (troca de placa, extensão desligada) guarda o relógio antes
+        # de sair.
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._on_term)
         self.settings = load_settings()
         self.settings.connect('changed::current', self._on_current_setting)
         self.settings.connect('changed::render-scale', self._on_draw_setting)
@@ -349,6 +373,31 @@ class Engine(Gtk.Application):
 
     def do_activate(self):
         pass
+
+    def _on_term(self):
+        self._save_clock()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+    def _save_clock(self):
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = f'{CLOCK_FILE}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'elapsed': self.clock(), 'saved': time.time()}, f)
+            os.replace(tmp, CLOCK_FILE)
+        except OSError as e:
+            print(f'gprengine: relógio: {e}', file=sys.stderr)
+
+    def _restore_clock(self):
+        try:
+            with open(CLOCK_FILE, encoding='utf-8') as f:
+                elapsed = float(json.load(f)['elapsed'])
+            os.remove(CLOCK_FILE)
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if elapsed >= 0:
+            self._elapsed = elapsed
 
     def fail(self, message):
         print(f'gprengine: {message}', file=sys.stderr)
@@ -384,6 +433,75 @@ class Engine(Gtk.Application):
     @property
     def render_scale(self):
         return self.settings.get_int('render-scale')
+
+    # --- ritmo dos quadros ---
+
+    def _content_rate(self, pkg):
+        """Quantos quadros por segundo o conteúdo pede, antes do limite do
+        usuário: None (o limite do usuário), 1 (só muda de segundo em
+        segundo, como um relógio sem animação) ou 0 (imagem parada)."""
+        try:
+            source = pkg.source()
+        except OSError:
+            return None
+        if ANIMATED_RE.search(source):
+            return pkg.fps or None
+        if CLOCK_RE.search(source):
+            return 1
+        return 0
+
+    def frame_rate(self):
+        """Quadros por segundo de verdade: o menor entre o limite do usuário
+        (e o da bateria) e o que o wallpaper atual precisa."""
+        pkg = self.current_package()
+        if pkg is None:
+            return 0
+        if pkg.id not in self._rates:
+            self._rates[pkg.id] = self._content_rate(pkg)
+        rate = self._rates[pkg.id]
+        return self.fps if rate is None else min(self.fps, rate)
+
+    def _running_windows(self):
+        return [w for c, w in self.windows.items()
+                if self.runs(c) and w.area.get_realized()]
+
+    def schedule_frames(self):
+        """Liga, desliga ou refaz o timer dos quadros.
+
+        Um timer só, na taxa do wallpaper, para todas as janelas: entre um
+        quadro e outro o processo dorme. (O tick do GTK viria a cada quadro
+        do monitor, 60 vezes ou mais por segundo, para usar só alguns.)"""
+        if self._frame_id:
+            GLib.source_remove(self._frame_id)
+            self._frame_id = 0
+        if not self._running_windows():
+            return
+        rate = self.frame_rate()
+        if rate == 1:
+            # No virar do segundo, para o relógio não andar atrasado.
+            self._frame_id = GLib.timeout_add(self._until_next_second(),
+                                              self._on_second)
+        elif rate > 0:
+            self._frame_id = GLib.timeout_add(max(1, round(1000 / rate)),
+                                              self._on_frame)
+
+    @staticmethod
+    def _until_next_second():
+        return int((1.0 - time.time() % 1.0) * 1000) + 5
+
+    def _tick_windows(self):
+        for window in self._running_windows():
+            window.tick()
+
+    def _on_frame(self):
+        self._tick_windows()
+        return GLib.SOURCE_CONTINUE
+
+    def _on_second(self):
+        self._tick_windows()
+        self._frame_id = GLib.timeout_add(self._until_next_second(),
+                                          self._on_second)
+        return GLib.SOURCE_REMOVE
 
     def clock(self):
         """Segundos de animação. Não anda enquanto pausado."""
@@ -472,9 +590,7 @@ class Engine(Gtk.Application):
                 held.add(reason)
             else:
                 held.discard(reason)
-            window = self.windows.get(connector)
-            if window:
-                window.set_running(self.runs(connector))
+            self.schedule_frames()
             self._emit_changed([])
             return
         was = self.paused
@@ -488,8 +604,7 @@ class Engine(Gtk.Application):
             self._elapsed += (time.monotonic() - self._resumed_at) * self._speed
         else:
             self._resumed_at = time.monotonic()
-        for connector, window in self.windows.items():
-            window.set_running(self.runs(connector))
+        self.schedule_frames()
         self._emit_changed(['Paused'])
 
     def set_current(self, pkg_id):
@@ -499,6 +614,7 @@ class Engine(Gtk.Application):
         if self.settings.get_string('current') != pkg_id:
             self.settings.set_string('current', pkg_id)
         self.redraw()
+        self.schedule_frames()
         self._emit_changed(['Current'])
         self._weather_tick()
 
@@ -524,10 +640,12 @@ class Engine(Gtk.Application):
         if pkg.error:
             self._emit_changed([])
             raise ValueError(pkg.error)
+        self._rates.pop(pkg_id, None)
         for window in self.windows.values():
             window._program_id = None
         if pkg_id == self.current:
             self.redraw()
+            self.schedule_frames()
             self._emit_changed([])
         else:
             self.set_current(pkg_id)
@@ -554,6 +672,7 @@ class Engine(Gtk.Application):
         erro no wallpaper em uso não troca de wallpaper: o último quadro que
         compilou continua na tela até o arquivo ser consertado."""
         self.packages = packages.discover()
+        self._rates.clear()
         self._validated = False
         self._editing = editing
         self._validate()
@@ -563,6 +682,7 @@ class Engine(Gtk.Application):
             for window in self.windows.values():
                 window._program_id = None
         self.redraw()
+        self.schedule_frames()
         self._watch_user()
 
     def _watch_user(self):
@@ -605,6 +725,55 @@ class Engine(Gtk.Application):
         return next((w for w in self.windows.values()
                      if w.area.get_realized()), None)
 
+    def _stamp(self, pkg):
+        try:
+            return [pkg.entry, os.path.getmtime(pkg.entry)]
+        except OSError:
+            return None
+
+    def _load_validation(self):
+        try:
+            with open(VALIDATION_CACHE, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        # Outro driver pode aceitar o que este recusa, e vice-versa.
+        if (not isinstance(data, dict) or
+                data.get('renderer') != self.gl_renderer or
+                data.get('version') != self.gl_version):
+            return {}
+        return data.get('packages') or {}
+
+    def _save_validation(self, results):
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = f'{VALIDATION_CACHE}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'renderer': self.gl_renderer,
+                           'version': self.gl_version,
+                           'packages': results}, f)
+            os.replace(tmp, VALIDATION_CACHE)
+        except OSError as e:
+            print(f'gprengine: cache de validação: {e}', file=sys.stderr)
+
+    def _from_cache(self, pkg, hit):
+        """Aplica um resultado guardado, se ainda vale para o arquivo atual
+        (e a miniatura gerada ainda existe)."""
+        stamp = self._stamp(pkg)
+        if not hit or not stamp or hit.get('stamp') != stamp:
+            return False
+        error = hit.get('error', '')
+        if not error and not pkg.thumbnail:
+            path = os.path.join(packages.THUMB_DIR, f'{pkg.id}.png')
+            try:
+                if os.path.getmtime(path) < stamp[1]:
+                    return False
+            except OSError:
+                return False
+            pkg.thumbnail = path
+        pkg.error = error
+        return True
+
     def _check(self, pkg, thumbnail=False):
         """Compila o pacote no contexto de uma janela e grava o resultado em
         pkg.error. Sem janela realizada ainda, não faz nada."""
@@ -639,9 +808,17 @@ class Engine(Gtk.Application):
         if self._validated or not self._primary():
             return
         self._validated = True
+        cache = self._load_validation()
+        results = {}
         for pkg in self.packages:
             if pkg.type == 'glsl' and pkg.entry:
-                self._check(pkg, thumbnail=True)
+                if not self._from_cache(pkg, cache.get(pkg.id)):
+                    self._check(pkg, thumbnail=True)
+                stamp = self._stamp(pkg)
+                if stamp:
+                    results[pkg.id] = {'stamp': stamp, 'error': pkg.error}
+        if results != cache:
+            self._save_validation(results)
         broken = self.package(self.current)
         if not self.current_package() and not (
                 self._editing and broken and broken.error):
@@ -697,6 +874,30 @@ class Engine(Gtk.Application):
 
     def _on_draw_setting(self, *_):
         self.redraw()
+        self.schedule_frames()
+
+    # --- congelar ---
+
+    def freeze(self):
+        """Grava o quadro atual de cada monitor e o relógio da animação, para
+        a extensão encerrar o renderer sem o fundo mudar. Devolve conector ->
+        caminho do PNG."""
+        try:
+            for name in os.listdir(FROZEN_DIR):
+                os.remove(os.path.join(FROZEN_DIR, name))
+        except OSError:
+            pass
+        stamp = int(time.time() * 1000)
+        frozen = {}
+        for connector, window in self.windows.items():
+            path = os.path.join(FROZEN_DIR, f'{connector}-{stamp}.png')
+            try:
+                if window.render_still(path):
+                    frozen[connector] = path
+            except (GLib.Error, OSError, RuntimeError) as e:
+                print(f'gprengine: congelar {connector}: {e}', file=sys.stderr)
+        self._save_clock()
+        return frozen
 
     # --- D-Bus ---
 
@@ -728,6 +929,7 @@ class Engine(Gtk.Application):
             'time': round(self.clock(), 3),
             'fps': self._measured_fps(),
             'fps_limit': self.fps,
+            'frame_rate': self.frame_rate(),
             'paused': self.paused,
             'reasons': sorted(self.reasons),
             'power_saving': self.power_saving,
@@ -760,12 +962,15 @@ class Engine(Gtk.Application):
                 self.set_paused(*params.unpack())
             elif method == 'SetPowerSaving':
                 self.power_saving = params.unpack()[0]
+                self.schedule_frames()
             elif method == 'Reload':
                 self.reload()
             elif method == 'List':
                 result = json.dumps([p.to_dict() for p in self.packages])
             elif method == 'Stats':
                 result = json.dumps(self.stats())
+            elif method == 'Freeze':
+                result = json.dumps(self.freeze())
             invocation.return_value(
                 GLib.Variant('(s)', (result,)) if result is not None else None)
         except ValueError as e:

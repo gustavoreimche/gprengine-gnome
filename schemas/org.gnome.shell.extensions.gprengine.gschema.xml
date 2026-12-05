@@ -55,6 +55,11 @@
       <default>false</default>
       <summary>Pausar o monitor que tiver qualquer janela aberta, não só quando coberto</summary>
     </key>
+    <key name="suspend-after" type="i">
+      <range min="0" max="3600"/>
+      <default>120</default>
+      <summary>Segundos com o wallpaper escondido até encerrar o renderer (0: nunca)</summary>
+    </key>
     <key name="force-offscreen" type="b">
       <default>false</default>
       <summary>Desenhar o fundo via textura intermediária (compatibilidade)</summary>

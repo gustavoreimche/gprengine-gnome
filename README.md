@@ -86,8 +86,11 @@ com miniatura, rode `tools/catalog-thumbs.py` antes do commit.
 | Tela desligada | Pausa |
 | Tela bloqueada | O renderer é encerrado e volta ao desbloquear |
 | Na bateria | Limita a 15 FPS; dá para continuar ou pausar |
+| Escondido por 2 minutos (qualquer motivo acima) | O renderer sai e libera a memória; o último quadro fica no fundo e ele volta quando o fundo aparece. Dá para mudar o tempo ou desligar |
 
-Pausado, o renderer não desenha nenhum quadro. Na visão geral ele volta a
+Pausado, o renderer não desenha nenhum quadro. Fora da pausa, ele só acorda
+na hora de cada quadro do wallpaper; um relógio sem animação desenha um quadro
+por segundo, e um shader parado, um só. Na visão geral ele volta a
 rodar, porque ali o fundo aparece.
 
 ## Criar um wallpaper

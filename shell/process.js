@@ -24,6 +24,7 @@ export class RendererProcess {
         // espera), 'restart' (religar já) ou 'stop'.
         this._onExitDo = 'crash';
         this._offloadFailed = false;
+        this._suspended = false;
         this.pid = 0;
 
         this._settings.connectObject('changed::gpu', () => {
@@ -116,12 +117,43 @@ export class RendererProcess {
     restart() {
         this._clearRetry();
         this._restarts = 0;
+        // Suspenso: sobe já com a configuração nova quando for retomado.
+        if (this._suspended)
+            return;
         if (this._proc) {
             this._onExitDo = 'restart';
             this._proc.send_signal(15);
         } else {
             this._spawn();
         }
+    }
+
+    get suspended() {
+        return this._suspended;
+    }
+
+    // Encerra o renderer de propósito (nada a desenhar por um bom tempo), sem
+    // contar como queda. resume() o traz de volta.
+    suspend() {
+        if (this._suspended || this._destroyed)
+            return;
+        this._suspended = true;
+        this._clearRetry();
+        if (this._proc) {
+            this._onExitDo = 'stop';
+            this._proc.send_signal(15);
+        }
+    }
+
+    resume() {
+        if (!this._suspended || this._destroyed)
+            return;
+        this._suspended = false;
+        this._restarts = 0;
+        if (this._proc)
+            this._onExitDo = 'restart';
+        else
+            this._spawn();
     }
 
     destroy() {
